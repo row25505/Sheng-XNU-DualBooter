@@ -66,7 +66,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -193,36 +193,11 @@ jobs:
 
       - name: tools
         run: |
-          # Install only missing small tools; skip Homebrew llvm/lld (no Intel bottles -> 2h+ source build).
-          NEED_BREW=""
-          for pkg_cmd in "dtc:dtc" "cmake:cmake" "mtools:mformat" "ninja:ninja" "pkgconf:pkg-config" "unifdef:unifdef" "zstd:zstd" "blacktop/tap/ipsw:ipsw"; do
-            pkg="${pkg_cmd%%:*}"
-            cmd="${pkg_cmd##*:}"
-            command -v "$cmd" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
-          done
-          [ -d "/usr/local/opt/bison" ] || [ -d "/opt/homebrew/opt/bison" ] || NEED_BREW="$NEED_BREW bison"
-          [ -d "/usr/local/opt/openssl@3" ] || [ -d "/opt/homebrew/opt/openssl@3" ] || NEED_BREW="$NEED_BREW openssl@3"
-          command -v rustup >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/rustup" ] || NEED_BREW="$NEED_BREW rustup"
-          if [ -n "$NEED_BREW" ]; then
-            echo "Installing missing brew packages:$NEED_BREW"
-            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install $NEED_BREW
-          fi
-
-          # Download official prebuilt glslang 16.7.0 (~2s instead of 35m cmake+spirv+glslang build)
-          GLSLANG_DIR="$(pwd)/glslang-prebuilt"
-          mkdir -p "$GLSLANG_DIR"
-          curl -fL --retry 3 "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" | tar -xz -C "$GLSLANG_DIR"
-          GLSLANG_BIN=$(find "$GLSLANG_DIR" -type f -name glslangValidator -o -name glslang | head -n 1)
-          [ -n "$GLSLANG_BIN" ] && echo "$(dirname "$GLSLANG_BIN")" >> "$GITHUB_PATH"
-
-          # Download official prebuilt LLVM + LLD for macOS x86_64 (~20s instead of compiling LLVM from source)
-          LLVM_DIR="$(pwd)/llvm-prebuilt"
-          mkdir -p "$LLVM_DIR"
-          curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.0/LLVM-19.1.0-macOS-X64.tar.xz" | tar -xJ -C "$LLVM_DIR" --strip-components=1
-          LLVM_PREFIX="$LLVM_DIR"
-          LLD_PREFIX="$LLVM_DIR"
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
-          # Keep prebuilt llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
@@ -234,16 +209,6 @@ jobs:
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
-          LLVM_UTILS_DIR="$(pwd)/llvm-utils-bin"
-          mkdir -p "$LLVM_UTILS_DIR"
-          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip llvm-lib llvm-rc lld-link ld.lld; do
-            [ -x "$LLVM_PREFIX/bin/$name" ] && ln -sf "$LLVM_PREFIX/bin/$name" "$LLVM_UTILS_DIR/$name"
-          done
-          echo "$LLVM_UTILS_DIR" >> "$GITHUB_PATH"
-          sudo mkdir -p /usr/local/opt/llvm/bin
-          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip llvm-lib llvm-rc lld-link ld.lld clang; do
-            [ -x "$LLVM_PREFIX/bin/$name" ] && sudo ln -sf "$LLVM_PREFIX/bin/$name" "/usr/local/opt/llvm/bin/$name"
-          done
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
