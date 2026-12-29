@@ -1,0 +1,263 @@
+name: build-unixnu-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      partition_gib:
+        description: "unixnu GPT partition size in GiB (must match boot-dualboot image)"
+        required: true
+        type: string
+        default: "128"
+
+permissions:
+  contents: read
+
+jobs:
+  build-root:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h /
+          sudo rm -rf /Users/runner/Library/Android /usr/local/lib/android /usr/local/share/dotnet /Library/Frameworks/Mono.framework || true
+          # Remove unneeded Xcode installations & simulator runtimes (make_unixnu_root only needs python3, hdiutil, aea, ipsw)
+          sudo rm -rf /Library/Developer/CoreSimulator /Applications/Xcode*.app || true
+          df -h /
+
+      - uses: actions/checkout@v4
+      - name: Check out UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: main
+          path: UniXNU-sheng
+          submodules: false
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: false
+
+      - name: Install ipsw and zstd
+        run: |
+          brew install blacktop/tap/ipsw zstd
+          command -v ipsw zstd hdiutil aea python3
+
+      - name: Build unixnu-root.img
+        env:
+          PARTITION_GIB: ${{ inputs.partition_gib }}
+        run: |
+          python3 tools/make_unixnu_root.py             --unixnu ./UniXNU             --device ./UniXNU-sheng             --os macos-27             --partition-gib "$PARTITION_GIB"             --output ./unixnu-root.img
+          ls -lh ./unixnu-root.img
+          rm -rf ./UniXNU/out ./UniXNU/.cache
+          df -h /
+
+      - name: Compress and split into 1500 MiB chunks
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+
+          img = pathlib.Path("unixnu-root.img")
+          parts_dir = pathlib.Path("parts")
+          parts_dir.mkdir(exist_ok=True)
+          chunk_limit = 1500 * 1024 * 1024
+
+          # Stream-hash raw sparse image while feeding zstd -T0 -3
+          raw_hash = hashlib.sha256()
+          raw_size = img.stat().st_size
+
+          proc = subprocess.Popen(
+              ["zstd", "-T0", "-3", "-c"],
+              stdin=subprocess.PIPE,
+              stdout=subprocess.PIPE,
+          )
+
+          import threading
+          def feeder():
+              with img.open("rb") as f:
+                  while True:
+                      buf = f.read(4 * 1024 * 1024)
+                      if not buf:
+                          break
+                      raw_hash.update(buf)
+                      proc.stdin.write(buf)
+              proc.stdin.close()
+
+          t = threading.Thread(target=feeder, daemon=True)
+          t.start()
+
+          parts = []
+          idx = 0
+          cur_written = 0
+          cur_hash = hashlib.sha256()
+          cur_path = parts_dir / f"part-{idx:02d}.zst"
+          cur_file = cur_path.open("wb")
+
+          while True:
+              buf = proc.stdout.read(4 * 1024 * 1024)
+              if not buf:
+                  break
+              mv = memoryview(buf)
+              pos = 0
+              while pos < len(mv):
+                  space = chunk_limit - cur_written
+                  take = min(space, len(mv) - pos)
+                  chunk = mv[pos : pos + take]
+                  cur_file.write(chunk)
+                  cur_hash.update(chunk)
+                  cur_written += take
+                  pos += take
+                  if cur_written == chunk_limit:
+                      cur_file.close()
+                      parts.append({"name": cur_path.name, "bytes": cur_written, "sha256": cur_hash.hexdigest()})
+                      print(f"Wrote {cur_path.name}: {cur_written} bytes", flush=True)
+                      idx += 1
+                      cur_written = 0
+                      cur_hash = hashlib.sha256()
+                      cur_path = parts_dir / f"part-{idx:02d}.zst"
+                      cur_file = cur_path.open("wb")
+
+          cur_file.close()
+          if cur_written > 0:
+              parts.append({"name": cur_path.name, "bytes": cur_written, "sha256": cur_hash.hexdigest()})
+              print(f"Wrote {cur_path.name}: {cur_written} bytes", flush=True)
+          else:
+              cur_path.unlink(missing_ok=True)
+
+          t.join()
+          rc = proc.wait()
+          assert rc == 0, f"zstd exited with {rc}"
+
+          manifest = {
+              "image_name": "unixnu-root.img",
+              "image_bytes": raw_size,
+              "image_sha256": raw_hash.hexdigest(),
+              "compression": "zstd",
+              "parts": parts,
+          }
+          (parts_dir / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2), flush=True)
+          img.unlink()
+          PY
+          ls -lh parts/
+
+      - name: Upload manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-manifest
+          path: parts/MANIFEST.json
+          retention-days: 2
+          compression-level: 0
+
+      - name: Upload part-00
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-00
+          path: parts/part-00.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-01
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-01
+          path: parts/part-01.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-02
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-02
+          path: parts/part-02.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-03
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-03
+          path: parts/part-03.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-04
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-04
+          path: parts/part-04.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-05
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-05
+          path: parts/part-05.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-06
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-06
+          path: parts/part-06.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-07
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-07
+          path: parts/part-07.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-08
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-08
+          path: parts/part-08.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-09
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-09
+          path: parts/part-09.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-10
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-10
+          path: parts/part-10.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
+
+      - name: Upload part-11
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-part-11
+          path: parts/part-11.zst
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
