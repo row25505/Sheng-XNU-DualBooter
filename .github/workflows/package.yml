@@ -66,7 +66,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -193,11 +193,29 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          # Install only missing small tools; skip Homebrew llvm/lld (no Intel bottles -> 2h+ source build).
+          NEED_BREW=""
+          for pkg_cmd in "dtc:dtc" "cmake:cmake" "mtools:mformat" "ninja:ninja" "pkgconf:pkg-config" "unifdef:unifdef" "zstd:zstd" "glslang:glslangValidator" "blacktop/tap/ipsw:ipsw"; do
+            pkg="${pkg_cmd%%:*}"
+            cmd="${pkg_cmd##*:}"
+            command -v "$cmd" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+          done
+          [ -d "/usr/local/opt/bison" ] || [ -d "/opt/homebrew/opt/bison" ] || NEED_BREW="$NEED_BREW bison"
+          [ -d "/usr/local/opt/openssl@3" ] || [ -d "/opt/homebrew/opt/openssl@3" ] || NEED_BREW="$NEED_BREW openssl@3"
+          command -v rustup >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/rustup" ] || NEED_BREW="$NEED_BREW rustup"
+          if [ -n "$NEED_BREW" ]; then
+            echo "Installing missing brew packages:$NEED_BREW"
+            brew install $NEED_BREW
+          fi
+
+          # Download official prebuilt LLVM + LLD for macOS x86_64 (~20s instead of compiling LLVM from source)
+          LLVM_DIR="$(pwd)/llvm-prebuilt"
+          mkdir -p "$LLVM_DIR"
+          curl -fL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.0/LLVM-19.1.0-macOS-X64.tar.xz" | tar -xJ -C "$LLVM_DIR" --strip-components=1
+          LLVM_PREFIX="$LLVM_DIR"
+          LLD_PREFIX="$LLVM_DIR"
           BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          # Keep prebuilt llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
